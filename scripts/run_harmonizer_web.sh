@@ -10,6 +10,7 @@ binary="./build-backend-lab/harmonizer_web"
 sources=(
   harmonizer_web.cpp
   harmonizer_rubberband_engine.hpp
+  audio_stream_stop.hpp
   collier_effects.hpp
   web/index.html
   CMakeLists.txt

@@ -5,6 +5,10 @@ Versioning and are tagged as `vMAJOR.MINOR.PATCH`.
 
 ## [Unreleased]
 
+- Fixed the source-build launcher failing to start on macOS when run without
+  arguments.
+- Fixed a freeze on macOS when switching audio devices while running.
+
 ## [0.1.0] - 2026-07-26
 
 - Added the native C++ harmonizer with Rubber Band Live 512.

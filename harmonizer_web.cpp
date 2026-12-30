@@ -46,6 +46,7 @@
 #include <portaudio.h>
 #include <aubio/aubio.h>
 
+#include "audio_stream_stop.hpp"
 #include "backends/output_bridge_controller.hpp"
 #include "collier_effects.hpp"
 
@@ -157,7 +158,7 @@ static std::atomic<bool> gAudioReady{false};
 static std::atomic<bool> gMidiReady{false};
 struct AudioEngine;
 
-struct AudioCallbackContext {
+struct AudioCallbackContext : StreamStopSignal {
     AudioEngine* engine = nullptr;
     std::atomic<bool> enabled{false};
 
@@ -1163,8 +1164,9 @@ static int audioInputCallback(const void* input, void*, unsigned long frames,
 {
     const auto callbackStart = std::chrono::steady_clock::now();
     auto* context = static_cast<AudioCallbackContext*>(ud);
-    if (!context || !context->enabled.load(std::memory_order_acquire))
-        return paContinue;
+    if (!context) return paContinue;
+    if (!context->enabled.load(std::memory_order_acquire))
+        return streamCallbackResult(*context);
     auto* eng = context->engine;
     const float* mic = static_cast<const float*>(input);
     if (statusFlags & paInputOverflow)
@@ -1202,7 +1204,7 @@ static int audioOutputCallback(const void*, void* output, unsigned long frames,
     auto* context = static_cast<AudioCallbackContext*>(ud);
     if (!context || !context->enabled.load(std::memory_order_acquire)) {
         if (stereo) std::fill(stereo, stereo + 2 * frames, 0.0f);
-        return paContinue;
+        return context ? streamCallbackResult(*context) : paContinue;
     }
     auto* eng = context->engine;
     if (gOutputBridgeRebasePending.exchange(false, std::memory_order_acq_rel)) {
@@ -1323,13 +1325,11 @@ static void closeAudioStreamLocked() {
         gAudioInputContext->enabled.store(false, std::memory_order_release);
     if (gAudioOutputContext)
         gAudioOutputContext->enabled.store(false, std::memory_order_release);
-    if (gAudioInputStream && Pa_IsStreamActive(gAudioInputStream) == 1)
-        Pa_StopStream(gAudioInputStream);
+    if (gAudioInputStream)
+        stopAndCloseStream(gAudioInputStream, *gAudioInputContext);
     gDspWorker.stop();
-    if (gAudioOutputStream && Pa_IsStreamActive(gAudioOutputStream) == 1)
-        Pa_StopStream(gAudioOutputStream);
-    if (gAudioInputStream) Pa_CloseStream(gAudioInputStream);
-    if (gAudioOutputStream) Pa_CloseStream(gAudioOutputStream);
+    if (gAudioOutputStream)
+        stopAndCloseStream(gAudioOutputStream, *gAudioOutputContext);
     gAudioInputStream = nullptr;
     gAudioOutputStream = nullptr;
     gAudioInputContext.reset();
@@ -1542,7 +1542,8 @@ static bool openAudioRouteLocked(AudioEngine* engine, PaDeviceIndex inputDevice,
     }
     if (error == paNoError) {
         gAudioRouteStage = "start-input";
-        error = Pa_StartStream(inputStream);
+        error = watchStreamFinished<AudioCallbackContext>(inputStream);
+        if (error == paNoError) error = Pa_StartStream(inputStream);
         if (error != paNoError) {
             failure = captureAudioRouteFailure(
                 error, gAudioRouteStage, portAudioDeviceName(inputDevice));
@@ -1551,7 +1552,8 @@ static bool openAudioRouteLocked(AudioEngine* engine, PaDeviceIndex inputDevice,
     if (error == paNoError) {
         Pa_Sleep(8);
         gAudioRouteStage = "start-output";
-        error = Pa_StartStream(outputStream);
+        error = watchStreamFinished<AudioCallbackContext>(outputStream);
+        if (error == paNoError) error = Pa_StartStream(outputStream);
         if (error != paNoError) {
             failure = captureAudioRouteFailure(
                 error, gAudioRouteStage, portAudioDeviceName(outputDevice));
@@ -1560,12 +1562,8 @@ static bool openAudioRouteLocked(AudioEngine* engine, PaDeviceIndex inputDevice,
     if (error != paNoError) {
         inputContext->enabled.store(false, std::memory_order_release);
         outputContext->enabled.store(false, std::memory_order_release);
-        if (inputStream && Pa_IsStreamActive(inputStream) == 1)
-            Pa_StopStream(inputStream);
-        if (outputStream && Pa_IsStreamActive(outputStream) == 1)
-            Pa_StopStream(outputStream);
-        if (inputStream) Pa_CloseStream(inputStream);
-        if (outputStream) Pa_CloseStream(outputStream);
+        stopAndCloseStream(inputStream, *inputContext);
+        stopAndCloseStream(outputStream, *outputContext);
         gDspWorker.stop();
         gAudioInputLatencyMs.store(0.0f, std::memory_order_relaxed);
         gAudioOutputLatencyMs.store(0.0f, std::memory_order_relaxed);
@@ -1657,23 +1655,21 @@ static bool switchAudioInput(AudioEngine* engine, PaDeviceIndex inputDevice) {
         failure = captureAudioRouteFailure(error, gAudioRouteStage, candidateName);
     } else {
         gAudioRouteStage = "start-input";
-        error = Pa_StartStream(candidateStream);
+        error = watchStreamFinished<AudioCallbackContext>(candidateStream);
+        if (error == paNoError) error = Pa_StartStream(candidateStream);
         if (error != paNoError)
             failure = captureAudioRouteFailure(error, gAudioRouteStage, candidateName);
     }
     if (error != paNoError) {
         candidateContext->enabled.store(false, std::memory_order_release);
-        if (candidateStream && Pa_IsStreamActive(candidateStream) == 1)
-            Pa_StopStream(candidateStream);
-        if (candidateStream) Pa_CloseStream(candidateStream);
+        stopAndCloseStream(candidateStream, *candidateContext);
         setAudioRouteFailureLocked(failure, elapsedMilliseconds(started), true);
         std::cerr << "[audio route] " << gAudioError << "\n";
         return false;
     }
 
     gAudioInputContext->enabled.store(false, std::memory_order_release);
-    if (Pa_IsStreamActive(gAudioInputStream) == 1) Pa_StopStream(gAudioInputStream);
-    Pa_CloseStream(gAudioInputStream);
+    stopAndCloseStream(gAudioInputStream, *gAudioInputContext);
     candidateContext->enabled.store(true, std::memory_order_release);
     gAudioInputStream = candidateStream;
     gAudioInputContext = std::move(candidateContext);
@@ -1735,23 +1731,21 @@ static bool switchAudioOutput(AudioEngine* engine, PaDeviceIndex outputDevice) {
         failure = captureAudioRouteFailure(error, gAudioRouteStage, candidateName);
     } else {
         gAudioRouteStage = "start-output";
-        error = Pa_StartStream(candidateStream);
+        error = watchStreamFinished<AudioCallbackContext>(candidateStream);
+        if (error == paNoError) error = Pa_StartStream(candidateStream);
         if (error != paNoError)
             failure = captureAudioRouteFailure(error, gAudioRouteStage, candidateName);
     }
     if (error != paNoError) {
         candidateContext->enabled.store(false, std::memory_order_release);
-        if (candidateStream && Pa_IsStreamActive(candidateStream) == 1)
-            Pa_StopStream(candidateStream);
-        if (candidateStream) Pa_CloseStream(candidateStream);
+        stopAndCloseStream(candidateStream, *candidateContext);
         setAudioRouteFailureLocked(failure, elapsedMilliseconds(started), true);
         std::cerr << "[audio route] " << gAudioError << "\n";
         return false;
     }
 
     gAudioOutputContext->enabled.store(false, std::memory_order_release);
-    if (Pa_IsStreamActive(gAudioOutputStream) == 1) Pa_StopStream(gAudioOutputStream);
-    Pa_CloseStream(gAudioOutputStream);
+    stopAndCloseStream(gAudioOutputStream, *gAudioOutputContext);
     rebaseOutputBridgeLocked(engine);
     candidateContext->enabled.store(true, std::memory_order_release);
     gAudioOutputStream = candidateStream;
