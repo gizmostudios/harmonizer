@@ -61,7 +61,8 @@ mkdir -p "$support/web"
 cp "$resources/web/index.html" "$support/web/index.html"
 cd "$support"
 
-"$root/harmonizer_web" "${args[@]}" --port "$port" \
+# macOS ships bash 3.2, where expanding an empty array under `set -u` is an error.
+"$root/harmonizer_web" ${args[@]+"${args[@]}"} --port "$port" \
   >> "$support/harmonizer.log" 2>&1 &
 server_pid=$!
 cleanup() {
