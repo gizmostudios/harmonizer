@@ -33,10 +33,10 @@ harmonizer_world: harmonizer_world.cpp
 harmonizer: harmonizer_midi.cpp
 	$(CXX) $(CXXFLAGS) $(CPPFLAGS) $< $(LDFLAGS) $(COMMON_AUDIO_LIBS) -lrubberband -lpthread $(MACOS_FRAMEWORKS) -o $@
 
-harmonizer_web: harmonizer_web.cpp harmonizer_rubberband_engine.hpp audio_stream_stop.hpp collier_effects.hpp backends/output_bridge_controller.hpp web/index.html
+harmonizer_web: harmonizer_web.cpp harmonizer_rubberband_engine.hpp audio_stream_stop.hpp collier_effects.hpp input_channel_mix.hpp backends/output_bridge_controller.hpp web/index.html
 	$(CXX) $(CXXFLAGS) -O3 -DNDEBUG $(CPPFLAGS) harmonizer_web.cpp $(LDFLAGS) -lportaudio -laubio -lrubberband -lpthread -framework CoreAudio -framework CoreFoundation -o $@
 
-harmonizer_web_portable: harmonizer_web.cpp harmonizer_rubberband_engine.hpp audio_stream_stop.hpp collier_effects.hpp backends/output_bridge_controller.hpp web/index.html
+harmonizer_web_portable: harmonizer_web.cpp harmonizer_rubberband_engine.hpp audio_stream_stop.hpp collier_effects.hpp input_channel_mix.hpp backends/output_bridge_controller.hpp web/index.html
 	rubberband_source="$$(./scripts/fetch_rubberband.sh)"; \
 	$(CXX) $(CXXFLAGS) -O3 -DNDEBUG $(CPPFLAGS) -I"$$rubberband_source" \
 		harmonizer_web.cpp "$$rubberband_source/single/RubberBandSingle.cpp" \
@@ -75,7 +75,7 @@ dev-midi: harmonizer
 	./scripts/dev_harmonizer.sh harmonizer harmonizer_midi.cpp
 
 dev-web: harmonizer_web
-	./scripts/dev_harmonizer.sh harmonizer_web harmonizer_web.cpp harmonizer_rubberband_engine.hpp audio_stream_stop.hpp collier_effects.hpp web/index.html
+	./scripts/dev_harmonizer.sh harmonizer_web harmonizer_web.cpp harmonizer_rubberband_engine.hpp audio_stream_stop.hpp collier_effects.hpp input_channel_mix.hpp web/index.html
 
 test-pitch: pitch_analyzer
 	./scripts/test_pitch_fixtures.sh

@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <map>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -49,6 +50,7 @@
 #include "audio_stream_stop.hpp"
 #include "backends/output_bridge_controller.hpp"
 #include "collier_effects.hpp"
+#include "input_channel_mix.hpp"
 
 #if defined(_WIN32)
 #define NOMINMAX
@@ -127,6 +129,7 @@ static constexpr UnvoicedMode kDefaultUnvoicedMode = UnvoicedMode::TcBypass;
 static constexpr int   kDefaultWebPort  = 8794;
 static constexpr const char* kWebIndexPath = "web/index.html";
 static constexpr const char* kAudioInputPreferencePath = ".harmonizer_input_device";
+static constexpr const char* kAudioInputChannelsPreferencePath = ".harmonizer_input_channels";
 static constexpr const char* kAudioOutputPreferencePath = ".harmonizer_output_device";
 
 #if defined(_WIN32)
@@ -161,6 +164,16 @@ struct AudioEngine;
 struct AudioCallbackContext : StreamStopSignal {
     AudioEngine* engine = nullptr;
     std::atomic<bool> enabled{false};
+    // Input streams only. The channel count is fixed once the stream is open.
+    int inputChannels = 1;
+    std::atomic<uint32_t> inputChannelMask{1};
+    InputChannelGains inputGains = inputChannelGains(1);
+
+    void selectInputChannels(int channels, uint32_t mask) {
+        inputChannels = channels;
+        inputChannelMask.store(mask, std::memory_order_relaxed);
+        inputGains = inputChannelGains(mask);
+    }
 
     AudioCallbackContext(AudioEngine* audioEngine, bool isEnabled)
         : engine(audioEngine), enabled(isEnabled) {}
@@ -1168,10 +1181,10 @@ static int audioInputCallback(const void* input, void*, unsigned long frames,
     if (!context->enabled.load(std::memory_order_acquire))
         return streamCallbackResult(*context);
     auto* eng = context->engine;
-    const float* mic = static_cast<const float*>(input);
+    const float* interleaved = static_cast<const float*>(input);
     if (statusFlags & paInputOverflow)
         eng->display.inputOverflows.fetch_add(1, std::memory_order_relaxed);
-    if (!mic) {
+    if (!interleaved) {
         const float callbackMs = elapsedMilliseconds(callbackStart);
         eng->display.inputCallbackLastMs.store(callbackMs, std::memory_order_relaxed);
         updateAtomicMax(eng->display.inputCallbackMaxMs, callbackMs);
@@ -1179,11 +1192,18 @@ static int audioInputCallback(const void* input, void*, unsigned long frames,
     }
 
     float inputPeak = 0.0f;
-    for (unsigned long i = 0; i < frames; i++) {
-        inputPeak = std::max(inputPeak, std::fabs(mic[i]));
-    }
-    if (gDspWorker.push(mic, frames)) {
-        eng->display.inputOverflows.fetch_add(1, std::memory_order_relaxed);
+    const uint32_t channelMask = context->inputChannelMask.load(std::memory_order_relaxed);
+    std::array<float, kFramesPerBuffer> mic;
+    for (unsigned long offset = 0; offset < frames;) {
+        const size_t count = std::min<size_t>(frames - offset, mic.size());
+        mixInputChannels(interleaved + offset * context->inputChannels,
+                         context->inputChannels, count, channelMask,
+                         context->inputGains, mic.data());
+        for (size_t i = 0; i < count; i++)
+            inputPeak = std::max(inputPeak, std::fabs(mic[i]));
+        if (gDspWorker.push(mic.data(), count))
+            eng->display.inputOverflows.fetch_add(1, std::memory_order_relaxed);
+        offset += count;
     }
 
     float previousInput = eng->display.inputPeak.load(std::memory_order_relaxed);
@@ -1400,6 +1420,35 @@ static void persistAudioInputLocked(PaDeviceIndex inputDevice) {
     }
 }
 
+// Each line is "<channel mask> <device name>", so every device keeps its own choice.
+static std::map<std::string, uint32_t> loadAudioInputChannels() {
+    std::map<std::string, uint32_t> choices;
+    std::ifstream input(kAudioInputChannelsPreferencePath);
+    uint32_t mask = 0;
+    std::string name;
+    while (input >> mask && std::getline(input >> std::ws, name)) choices[name] = mask;
+    return choices;
+}
+
+static uint32_t preferredInputChannelMask(const std::string& device, int channels) {
+    const auto choices = loadAudioInputChannels();
+    const auto found = choices.find(device);
+    return validInputChannelMask(found == choices.end() ? 1u : found->second, channels);
+}
+
+static bool selectAudioInputChannels(uint32_t mask) {
+    std::lock_guard<std::mutex> lock(gAudioMutex);
+    if (!gAudioInputContext || mask == 0 ||
+        validInputChannelMask(mask, gAudioInputContext->inputChannels) != mask)
+        return false;
+    gAudioInputContext->inputChannelMask.store(mask, std::memory_order_relaxed);
+    auto choices = loadAudioInputChannels();
+    choices[gAudioInputName] = mask;
+    std::ofstream output(kAudioInputChannelsPreferencePath, std::ios::trunc);
+    for (const auto& [name, value] : choices) output << value << ' ' << name << '\n';
+    return true;
+}
+
 struct AudioStreamParameters {
     PaStreamParameters value{};
 #if defined(__APPLE__)
@@ -1414,7 +1463,8 @@ static bool prepareAudioStreamParametersLocked(PaDeviceIndex device, bool input,
     if (input && info->maxInputChannels < 1) return false;
     if (!input && info->maxOutputChannels < 2) return false;
     prepared.value.device = device;
-    prepared.value.channelCount = input ? 1 : 2;
+    prepared.value.channelCount = input
+        ? std::min(info->maxInputChannels, kMaxInputChannels) : 2;
     prepared.value.sampleFormat = paFloat32;
     prepared.value.suggestedLatency = input
         ? info->defaultLowInputLatency : info->defaultLowOutputLatency;
@@ -1519,6 +1569,10 @@ static bool openAudioRouteLocked(AudioEngine* engine, PaDeviceIndex inputDevice,
     PaStream* outputStream = nullptr;
     auto inputContext = std::make_unique<AudioCallbackContext>(engine, true);
     auto outputContext = std::make_unique<AudioCallbackContext>(engine, true);
+    inputContext->selectInputChannels(
+        inputParameters.value.channelCount,
+        preferredInputChannelMask(portAudioDeviceName(inputDevice),
+                                  inputParameters.value.channelCount));
     gAudioRouteStatus = "opening";
     gAudioRouteStage = "open-input";
     PaError error = Pa_OpenStream(&inputStream, &inputParameters.value, nullptr,
@@ -1644,6 +1698,9 @@ static bool switchAudioInput(AudioEngine* engine, PaDeviceIndex inputDevice) {
     const std::string candidateName = portAudioDeviceName(inputDevice);
     PaStream* candidateStream = nullptr;
     auto candidateContext = std::make_unique<AudioCallbackContext>(engine, false);
+    candidateContext->selectInputChannels(
+        parameters.value.channelCount,
+        preferredInputChannelMask(candidateName, parameters.value.channelCount));
     gAudioRouteStatus = "opening";
     gAudioRouteStage = "open-input";
     PaError error = Pa_OpenStream(&candidateStream, &parameters.value, nullptr,
@@ -1911,6 +1968,17 @@ static std::string readTextFile(const char* path) {
     std::ostringstream buffer;
     buffer << in.rdbuf();
     return buffer.str();
+}
+
+// Changes whenever web/index.html is saved, so open pages can refresh themselves.
+static std::string webInterfaceVersion() {
+    std::error_code error;
+    const auto modified = std::filesystem::last_write_time(kWebIndexPath, error);
+    if (error) return "";
+    const auto size = std::filesystem::file_size(kWebIndexPath, error);
+    if (error) return "";
+    return std::to_string(static_cast<long long>(modified.time_since_epoch().count())) + "-" +
+           std::to_string(size);
 }
 
 static bool sendAll(SocketHandle fd, const std::string& text) {
@@ -2202,6 +2270,8 @@ static std::string stateJson(AudioEngine* eng) {
     int audioPortAudioError = paNoError;
     long audioHostError = 0;
     PaDeviceIndex audioInputDevice = paNoDevice;
+    int audioInputChannels = 0;
+    uint32_t audioInputChannelMask = 0;
     PaDeviceIndex audioOutputDevice = paNoDevice;
     {
         std::lock_guard<std::mutex> lock(gAudioMutex);
@@ -2216,6 +2286,11 @@ static std::string stateJson(AudioEngine* eng) {
         audioHostError = gAudioHostError;
         audioHostErrorText = gAudioHostErrorText;
         audioInputDevice = gAudioInputDevice;
+        if (gAudioInputContext) {
+            audioInputChannels = gAudioInputContext->inputChannels;
+            audioInputChannelMask =
+                gAudioInputContext->inputChannelMask.load(std::memory_order_relaxed);
+        }
         audioOutputDevice = gAudioOutputDevice;
     }
 
@@ -2300,6 +2375,7 @@ static std::string stateJson(AudioEngine* eng) {
     std::ostringstream out;
     out << "{"
         << "\"serverInstance\":" << jsonString(gServerInstance)
+        << ",\"uiVersion\":" << jsonString(webInterfaceVersion())
         << ",\"audioReady\":" << (gAudioReady.load(std::memory_order_relaxed) ? "true" : "false")
         << ",\"audioError\":" << jsonString(audioError)
         << ",\"audioRouteStatus\":" << jsonString(audioRouteStatus)
@@ -2312,6 +2388,8 @@ static std::string stateJson(AudioEngine* eng) {
         << ",\"audioInput\":" << jsonString(audioInput)
         << ",\"audioOutput\":" << jsonString(audioOutput)
         << ",\"audioInputDevice\":" << audioInputDevice
+        << ",\"audioInputChannels\":" << audioInputChannels
+        << ",\"audioInputChannelMask\":" << audioInputChannelMask
         << ",\"audioOutputDevice\":" << audioOutputDevice
         << ",\"audioInputLatencyMs\":" << gAudioInputLatencyMs.load(std::memory_order_relaxed)
         << ",\"audioOutputLatencyMs\":" << gAudioOutputLatencyMs.load(std::memory_order_relaxed)
@@ -2839,6 +2917,13 @@ private:
                 sendAll(client, response(switched ? "200 OK" : "409 Conflict",
                                          "application/json", stateJson(engine_) + "\n"));
             }
+        } else if (path == "/api/audio-input-channels") {
+            float mask = 0.0f;
+            const bool selected = queryFloat(query, "mask", mask) && mask >= 1.0f &&
+                mask < static_cast<float>(1u << kMaxInputChannels) &&
+                selectAudioInputChannels(static_cast<uint32_t>(mask));
+            sendAll(client, response(selected ? "200 OK" : "400 Bad Request",
+                                     "application/json", stateJson(engine_) + "\n"));
         } else if (path == "/api/audio-outputs") {
             sendAll(client, response("200 OK", "application/json", audioOutputsJson() + "\n"));
         } else if (path == "/api/audio-output") {

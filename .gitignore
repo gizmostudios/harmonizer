@@ -6,6 +6,7 @@
 *~
 
 # Local Harmonizer state
+/.harmonizer_input_channels
 /.harmonizer_input_device
 /.harmonizer_output_device
 *.log

@@ -37,10 +37,49 @@ if(NOT rubberband_POPULATED)
   FetchContent_Populate(rubberband)
 endif()
 
+# Patch a build-tree copy of LiveShifter so the pristine download is untouched:
+# - Every pitch change restarts the output resampler's fractional position, which
+#   can cost one more input sample than the block needs. Keep a small reserve so
+#   the block is never short (a repeated-sample glitch).
+# - Starting at a 4x upward shift pre-pads the whole input ring buffer, leaving no
+#   space for the first block, which was dropped. Leave room for that block.
+# Extra arguments are further original/replacement pairs. The patched file is only
+# rewritten when it changes, so reconfiguring does not recompile Rubber Band.
+function(copy_patched_rubberband destination)
+  file(COPY "${rubberband_SOURCE_DIR}/" DESTINATION "${destination}"
+    PATTERN "R3LiveShifter.cpp" EXCLUDE)
+  set(shifter "src/finer/R3LiveShifter.cpp")
+  file(READ "${rubberband_SOURCE_DIR}/${shifter}" contents)
+  set(patches
+    "int requiredInOutbuf = int(ceil(incount / outRatio))"
+    "int requiredInOutbuf = int(ceil(incount / outRatio)) + 4"
+    "int inRingBufferSize = getWindowSourceSize() * 4"
+    "int inRingBufferSize = getWindowSourceSize() * 4 + int(getBlockSize())"
+    ${ARGN})
+  while(patches)
+    list(POP_FRONT patches original replacement)
+    string(FIND "${contents}" "${original}" match)
+    if(match EQUAL -1)
+      message(FATAL_ERROR "Rubber Band patch no longer applies: ${original}")
+    endif()
+    string(REPLACE "${original}" "${replacement}" contents "${contents}")
+  endwhile()
+  set(current "")
+  if(EXISTS "${destination}/${shifter}")
+    file(READ "${destination}/${shifter}" current)
+  endif()
+  if(NOT current STREQUAL contents)
+    file(WRITE "${destination}/${shifter}" "${contents}")
+  endif()
+endfunction()
+
+set(rubberband_live_source "${CMAKE_BINARY_DIR}/rubberband-live-source")
+copy_patched_rubberband("${rubberband_live_source}")
+
 add_library(rubberband_live STATIC
-  "${rubberband_SOURCE_DIR}/single/RubberBandSingle.cpp"
+  "${rubberband_live_source}/single/RubberBandSingle.cpp"
 )
-target_include_directories(rubberband_live PUBLIC "${rubberband_SOURCE_DIR}")
+target_include_directories(rubberband_live PUBLIC "${rubberband_live_source}")
 
 add_executable(harmonizer_web
   harmonizer_web.cpp
@@ -109,27 +148,22 @@ if(HARMONIZER_BUILD_BACKEND_LAB)
   )
   add_test(NAME collier_effects COMMAND collier_effects_test)
 
+  add_executable(input_channel_mix_test
+    tests/input_channel_mix_test.cpp
+    input_channel_mix.hpp
+  )
+  target_include_directories(input_channel_mix_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  target_compile_options(input_channel_mix_test PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra>
+  )
+  add_test(NAME input_channel_mix COMMAND input_channel_mix_test)
+
   set(rubberband_live128_source "${CMAKE_BINARY_DIR}/rubberband-live128-source")
-  file(REMOVE_RECURSE "${rubberband_live128_source}")
-  file(COPY "${rubberband_SOURCE_DIR}/" DESTINATION "${rubberband_live128_source}")
-  set(rubberband_live128_impl
-      "${rubberband_live128_source}/src/finer/R3LiveShifter.cpp")
-  file(READ "${rubberband_live128_impl}" rubberband_live128_contents)
-  set(rubberband_live128_original
-      "R3LiveShifter::getBlockSize() const\n{\n    return 512;\n}")
-  set(rubberband_live128_replacement
-      "R3LiveShifter::getBlockSize() const\n{\n    return 128;\n}")
-  string(FIND "${rubberband_live128_contents}"
-              "${rubberband_live128_original}"
-              rubberband_live128_match)
-  if(rubberband_live128_match EQUAL -1)
-    message(FATAL_ERROR "Rubber Band LiveShifter block-size patch no longer applies")
-  endif()
-  string(REPLACE "${rubberband_live128_original}"
-                 "${rubberband_live128_replacement}"
-                 rubberband_live128_contents
-                 "${rubberband_live128_contents}")
-  file(WRITE "${rubberband_live128_impl}" "${rubberband_live128_contents}")
+  copy_patched_rubberband("${rubberband_live128_source}"
+    "R3LiveShifter::getBlockSize() const\n{\n    return 512"
+    "R3LiveShifter::getBlockSize() const\n{\n    return 128")
   add_library(rubberband_live128 STATIC
     "${rubberband_live128_source}/single/RubberBandSingle.cpp"
   )

@@ -140,9 +140,12 @@ the device if CoreAudio cannot start it there either.
 Build every backend and start the single-port development server with:
 
 ```bash
-./scripts/build_backend_lab.sh
 ./scripts/run_harmonizer_web.sh
 ```
+
+This is live: saving `web/index.html` updates the open page (style-only changes
+are applied without a reload), and saving native code rebuilds and restarts the
+server on the current pitch shifter. A failed build keeps the old server running.
 
 The standalone backend commands remain available for offline benchmarking.
 See `backend_lab/README.md` for pinned dependencies, rejected candidates,
@@ -166,7 +169,25 @@ By default, the physical computer-keyboard map begins at F3 on Left Shift,
 reaches B4 on Slash, continues at C5 on Tab, and reaches B6 on Backslash. The
 **Keyboard octave** draggable number transposes the whole map by octaves, and
 the corresponding physical keys are labeled on the piano display. Web MIDI
-devices can be selected independently from the MIDI input menu.
+devices can be selected independently from the MIDI input menu. **Right
+Shift+C** switches the controls between compact and roomy spacing. (Left Shift is
+a note key.)
+
+Click a control's row and type to set its value; it applies as you type. Enter
+finishes, Escape restores the previous value, and dragging still works.
+Percentages take two digits at a time: keep typing and the next digit starts a
+new value. Drag or use the arrow keys to reach 100% or more.
+
+**Input channel** appears when the audio input has more than one channel. Pick a
+single input, or a pair such as **Input 1+2** to mix both at full level. The
+choice is remembered for each device.
+
+The **Clock** control sends MIDI clock (24 ticks per beat) to connected MIDI
+outputs while the page is open. It defaults to 120 BPM; type a tempo, or drag
+below 20 to turn it off. Click its chevron to choose which devices receive it:
+new devices are on by default, macOS virtual buses are off. Each device also has
+a Start/Stop button. Start is sent on the next beat; Stop is sent right away, and
+also when the device is unticked, the clock is turned off or the page closes.
 
 ## Testing
 

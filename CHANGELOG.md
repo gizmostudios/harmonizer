@@ -8,6 +8,18 @@ Versioning and are tagged as `vMAJOR.MINOR.PATCH`.
 - Fixed the source-build launcher failing to start on macOS when run without
   arguments.
 - Fixed a freeze on macOS when switching audio devices while running.
+- Fixed Rubber Band Live blocks that came up a sample short after pitch changes,
+  and a dropped first block when a voice started near four times the sung pitch.
+- Added a Clock control that sends MIDI clock to connected MIDI devices
+  (120 BPM by default).
+- Added an input channel choice for devices with more than one input: a single
+  input, or a pair mixed together. The choice is remembered per device.
+- Added a compact control layout (toggle with Right Shift+C) and
+  typing values directly into any numeric control.
+- Added an expandable device list to the Clock control for choosing which MIDI
+  outputs receive the clock, with Start/Stop for each device.
+- Added live reload to the development server: saved interface changes appear in
+  the open page without a rebuild.
 
 ## [0.1.0] - 2026-07-26
 
