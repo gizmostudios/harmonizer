@@ -160,6 +160,18 @@ if(HARMONIZER_BUILD_BACKEND_LAB)
   )
   add_test(NAME input_channel_mix COMMAND input_channel_mix_test)
 
+  add_executable(midi_voice_engine_test
+    tests/midi_voice_engine_test.cpp
+    midi_voice_engine.hpp
+  )
+  target_include_directories(midi_voice_engine_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}"
+  )
+  target_compile_options(midi_voice_engine_test PRIVATE
+    $<$<CXX_COMPILER_ID:AppleClang,Clang,GNU>:-Wall;-Wextra>
+  )
+  add_test(NAME midi_voice_engine COMMAND midi_voice_engine_test)
+
   set(rubberband_live128_source "${CMAKE_BINARY_DIR}/rubberband-live128-source")
   copy_patched_rubberband("${rubberband_live128_source}"
     "R3LiveShifter::getBlockSize() const\n{\n    return 512"

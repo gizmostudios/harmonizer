@@ -12,6 +12,10 @@ Versioning and are tagged as `vMAJOR.MINOR.PATCH`.
   and a dropped first block when a voice started near four times the sung pitch.
 - Added a Clock control that sends MIDI clock to connected MIDI devices
   (120 BPM by default).
+- Added a MIDI pitch source that turns a monophonic synth into a polyphonic one:
+  the pitch comes from its notes instead of detection, and its own note passes
+  straight through.
+- Added Quantize, which holds notes played just before a clock grid line until it.
 - Added an input channel choice for devices with more than one input: a single
   input, or a pair mixed together. The choice is remembered per device.
 - Added a compact control layout (toggle with Right Shift+C) and

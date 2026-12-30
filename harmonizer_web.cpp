@@ -51,6 +51,7 @@
 #include "backends/output_bridge_controller.hpp"
 #include "collier_effects.hpp"
 #include "input_channel_mix.hpp"
+#include "midi_voice_engine.hpp"
 
 #if defined(_WIN32)
 #define NOMINMAX
@@ -125,6 +126,16 @@ enum class UnvoicedMode : int {
     HoldRatio = 1,
 };
 static constexpr UnvoicedMode kDefaultUnvoicedMode = UnvoicedMode::TcBypass;
+
+// Where the input's pitch comes from. The MIDI modes are for a monophonic
+// synth that sends the notes it plays; they differ in its note priority.
+enum class PitchSource : int { Audio = 0, MidiLast, MidiLow, MidiHigh };
+static constexpr const char* kPitchSourceKeys[] = {
+    "audio", "midi", "midi-low", "midi-high"};
+// How much later than its MIDI note a synth's sound reaches the engine, less
+// the few milliseconds of slack held notes have. Depends on the interface.
+static constexpr float kDefaultMidiTimingMs = 5.0f;
+static constexpr float kMaxMidiTimingMs = 40.0f;
 
 static constexpr int   kDefaultWebPort  = 8794;
 static constexpr const char* kWebIndexPath = "web/index.html";
@@ -404,6 +415,11 @@ static int unvoicedModeFromKey(const std::string& key) {
         ? static_cast<int>(UnvoicedMode::HoldRatio)
         : static_cast<int>(UnvoicedMode::TcBypass);
 }
+static int pitchSourceFromKey(const std::string& key) {
+    for (int source = 0; source < 4; ++source)
+        if (key == kPitchSourceKeys[source]) return source;
+    return static_cast<int>(PitchSource::Audio);
+}
 static inline float foldHighPitchCandidate(float hz, float anchorMidi) {
     if (hz <= 0.0f) return -1.0f;
 
@@ -580,6 +596,10 @@ struct SharedDisplay {
     std::atomic<float>    earlyPathLatencyMs{-1.0f};
     std::atomic<float>    qualityPathLatencyMs{-1.0f};
     std::atomic<int>      unvoicedMode{static_cast<int>(kDefaultUnvoicedMode)};
+    std::atomic<int>      pitchSource{static_cast<int>(PitchSource::Audio)};
+    std::atomic<float>    midiTimingMs{kDefaultMidiTimingMs};
+    std::atomic<int>      quantizeSteps{0};      // grid lines per beat, 0 = off
+    std::atomic<float>    midiSoundLagMs{-1.0f}; // last measured, -1 = unknown
     std::atomic<bool>     unvoicedActive{false};
     std::atomic<float>    sibilanceScore{0.0f};
     std::atomic<float>    inputPeak{0.0f};
@@ -793,6 +813,109 @@ static inline void processCollierEffects(SharedDisplay& display,
     }
 }
 
+static harmonizer::MidiVoiceEngine gMidiVoices(static_cast<double>(kSampleRate));
+
+// Audio-thread state of the MIDI pitch source.
+struct MidiPitchRuntime {
+    bool active = false;
+    float fade = 1.0f;       // hides the change between pitch sources
+    float level = 0.0f;
+    size_t quietSamples = 0;
+    uint64_t noteSample = 0; // waiting for the sound of a note after silence
+    uint32_t keyDowns = 0;
+    bool awaitingSound = false;
+
+    void switchTo(AudioEngine* eng, bool midi) {
+        active = midi;
+        fade = 0.0f;
+        gMidiVoices.reset();
+        awaitingSound = false;
+        std::fill(eng->outputL.begin(), eng->outputL.end(), 0.0f);
+        std::fill(eng->outputR.begin(), eng->outputR.end(), 0.0f);
+        eng->display.midiSoundLagMs.store(-1.0f, std::memory_order_relaxed);
+    }
+};
+static MidiPitchRuntime gMidiPitch;
+
+static void processMidiPitchSample(AudioEngine* eng, float s, float& outL, float& outR) {
+    SharedDisplay& display = eng->display;
+    const uint64_t clock = eng->sampleClock.load(std::memory_order_relaxed);
+    const float gate = display.voicedGateRms.load(std::memory_order_relaxed);
+    const int source = display.pitchSource.load(std::memory_order_relaxed);
+    const auto priority = source == static_cast<int>(PitchSource::MidiLow)
+        ? harmonizer::NotePriority::Low
+        : source == static_cast<int>(PitchSource::MidiHigh)
+            ? harmonizer::NotePriority::High : harmonizer::NotePriority::Last;
+
+    gMidiVoices.advance(clock, priority);
+
+    // After silence, the time from a note to its sound shows how far MIDI runs
+    // ahead of the audio. It is only reported, never acted on.
+    if (gMidiPitch.keyDowns != gMidiVoices.keyDowns()) {
+        gMidiPitch.keyDowns = gMidiVoices.keyDowns();
+        if (gMidiPitch.quietSamples > kSampleRate / 20) {
+            gMidiPitch.awaitingSound = true;
+            gMidiPitch.noteSample = clock;
+        }
+    }
+    if (std::fabs(s) >= gate * 0.5f) {
+        if (gMidiPitch.awaitingSound) {
+            const float lag = 1000.0f * (clock - gMidiPitch.noteSample) / kSampleRate +
+                display.midiTimingMs.load(std::memory_order_relaxed);
+            if (lag <= kMaxMidiTimingMs)
+                display.midiSoundLagMs.store(lag, std::memory_order_relaxed);
+        }
+        gMidiPitch.awaitingSound = false;
+        gMidiPitch.quietSamples = 0;
+    } else {
+        gMidiPitch.quietSamples++;
+    }
+
+    if (clock % kFramesPerBuffer == 0) {
+        eng->monitorGainLinear = std::pow(
+            10.0f, display.monitorGainDb.load(std::memory_order_relaxed) / 20.0f);
+    }
+    const float input = s * eng->monitorGainLinear;
+    float wetGain = 0.0f, dryGain = 0.0f;
+    wetDryFromBalance(display.wetDryBalance.load(std::memory_order_relaxed), wetGain, dryGain);
+    gMidiVoices.process(input, s, gate * 0.2f,
+                        [&](int note) { return display.glideTargetMidi(note, clock); },
+                        outL, outR);
+    outL = std::tanh(outL * wetGain + input * dryGain);
+    outR = std::tanh(outR * wetGain + input * dryGain);
+
+    eng->pitchBuf[eng->pitchPos++] = s;
+    if (eng->pitchPos < kPitchHopSize) return;
+    eng->pitchPos = 0;
+    float energy = 0.0f;
+    for (float sample : eng->pitchBuf) energy += sample * sample;
+    eng->recentPitchRms = std::sqrt(energy / kPitchHopSize);
+    const bool voiced = gMidiVoices.sounding() && gMidiVoices.sourceNote() >= 0 &&
+                        eng->recentPitchRms >= gate * 0.2f;
+    const float midi = voiced ? static_cast<float>(gMidiVoices.sourceNote()) : -1.0f;
+    eng->detectedMidi = midi;
+    display.rawMidi.store(midi, std::memory_order_relaxed);
+    display.detectedMidi.store(midi, std::memory_order_relaxed);
+    display.correctionMidi.store(midi, std::memory_order_relaxed);
+    display.pitchRms.store(eng->recentPitchRms, std::memory_order_relaxed);
+    display.pitchStable.store(voiced, std::memory_order_relaxed);
+    display.pitchVoiced.store(voiced, std::memory_order_relaxed);
+    display.unvoicedActive.store(false, std::memory_order_relaxed);
+#ifdef HARMONIZER_CUSTOM_PITCH_CONTROL
+    display.appendPitchTelemetry(clock, clock, midi, clock, midi, clock, midi, 0.0f, 0.0f);
+#endif
+    if (eng->capture.active.load(std::memory_order_acquire)) {
+        Capture::FrameRow row{};
+        row.sample = clock;
+        row.rms = eng->recentPitchRms;
+        row.rawHz = row.foldedHz = row.medianHz = voiced ? noteToFreq(midi) : -1.0f;
+        row.smoothedMidi = row.correctionMidi = midi;
+        row.predictedEarlyMidi = row.predictedQualityMidi = midi;
+        row.stable = row.voiced = voiced ? 1 : 0;
+        eng->capture.appendFrame(row);
+    }
+}
+
 struct BackendSpec {
     const char* key;
     const char* name;
@@ -814,8 +937,21 @@ static std::string gServerInstance;
 
 // ── Per-sample engine step (shared by live callback and --render) ──────────
 
+static void applyDeferredNotes(AudioEngine* eng);
+
 static inline void processSample(AudioEngine* eng, float s, float& outL, float& outR) {
+    if (eng->sampleClock.load(std::memory_order_relaxed) % 32 == 0) applyDeferredNotes(eng);
+    const bool midiPitch = eng->display.pitchSource.load(std::memory_order_relaxed) !=
+                           static_cast<int>(PitchSource::Audio);
+    if (midiPitch != gMidiPitch.active) {
+        gMidiPitch.fade -= 1.0f / (0.005f * kSampleRate);
+        if (gMidiPitch.fade <= 0.0f) gMidiPitch.switchTo(eng, midiPitch);
+    } else if (gMidiPitch.fade < 1.0f) {
+        gMidiPitch.fade = std::min(1.0f, gMidiPitch.fade + 1.0f / (0.005f * kSampleRate));
+    }
+
     {
+        if (!gMidiPitch.active) {
         // Feed pitch detector
         eng->pitchBuf[eng->pitchPos++] = s;
         if (eng->pitchPos >= kPitchHopSize) {
@@ -995,6 +1131,11 @@ static inline void processSample(AudioEngine* eng, float s, float& outL, float& 
         eng->inputBuf[eng->bufPos] = clampf(s * eng->monitorGainLinear, -1.0f, 1.0f);
         outL = eng->outputL[eng->bufPos];
         outR = eng->outputR[eng->bufPos];
+        } else {
+            processMidiPitchSample(eng, s, outL, outR);
+        }
+        outL *= gMidiPitch.fade;
+        outR *= gMidiPitch.fade;
         processCollierEffects(eng->display, outL, outR, outL, outR);
 
         uint64_t clock = eng->sampleClock.load(std::memory_order_relaxed);
@@ -1020,7 +1161,7 @@ static inline void processSample(AudioEngine* eng, float s, float& outL, float& 
         if (eng->capture.active.load(std::memory_order_acquire))
             eng->capture.appendAudio(s, outL, outR);
 
-        if (++eng->bufPos >= eng->blockSize) {
+        if (!gMidiPitch.active && ++eng->bufPos >= eng->blockSize) {
             const auto blockStart = std::chrono::steady_clock::now();
             eng->processBlock();
             const float blockMs = elapsedMilliseconds(blockStart);
@@ -1894,9 +2035,98 @@ static void shutdownAudio() {
 
 // ── MIDI ───────────────────────────────────────────────────────────────────
 
-static void handleNoteOn(AudioEngine* eng, int note) {
-    if (note < 0 || note > 127) return;
-    std::lock_guard<std::mutex> lock(eng->midiMutex);
+// Maps the browser's note times to engine samples. Requests arrive with
+// varying delay, so the quickest recent one sets the relation between the two
+// clocks; the others are then placed where they belong.
+struct NoteClock {
+    double offset = 0.0;
+    uint64_t updated = 0;
+    bool ready = false;
+
+    double sampleAt(double clientMs, uint64_t clock) {
+        const double client = clientMs * 0.001 * kSampleRate;
+        const double observed = static_cast<double>(clock) - client;
+        // Forget slowly, because the two clocks drift apart.
+        const double leaked = offset + (clock - updated) * 2e-4;
+        offset = ready && observed - leaked < 0.1 * kSampleRate
+            ? std::min(observed, leaked) : observed;
+        updated = clock;
+        ready = true;
+        return client + offset;
+    }
+};
+static NoteClock gNoteClock; // guarded by AudioEngine::midiMutex
+
+struct NoteOrigin {
+    bool playsInput = true; // the note also sounds on the audio input
+    double clientMs = -1.0; // when the browser received it
+};
+
+// The browser's beat, for quantizing. Everything below is guarded by midiMutex.
+struct BeatGrid {
+    double beatMs = 0.0; // browser time of any beat
+    double bpm = 0.0;
+    uint64_t updated = 0;
+    std::string source; // the page that sent it
+    int devices = 0;    // how many devices that page clocks
+};
+static BeatGrid gBeatGrid;
+static std::array<double, 128> gNoteDelay{}; // samples a held note was put back
+
+struct DeferredNote {
+    double sample;
+    int note;
+    bool on;
+};
+static std::vector<DeferredNote> gDeferredNotes; // listening mode only
+static std::atomic<int> gDeferredCount{0};
+
+static double noteSample(AudioEngine* eng, const NoteOrigin& origin) {
+    const uint64_t clock = eng->sampleClock.load(std::memory_order_relaxed);
+    return origin.clientMs > 0.0 ? gNoteClock.sampleAt(origin.clientMs, clock)
+                                 : static_cast<double>(clock);
+}
+
+// How long a note played at this sample waits for the grid. A live note cannot
+// be moved back in time, so one that is late for its nearest line plays now.
+static double quantizeDelay(AudioEngine* eng, double sample, const NoteOrigin& origin) {
+    const int steps = eng->display.quantizeSteps.load(std::memory_order_relaxed);
+    const uint64_t clock = eng->sampleClock.load(std::memory_order_relaxed);
+    if (steps <= 0 || gBeatGrid.bpm <= 0.0 || origin.clientMs <= 0.0 ||
+        clock - gBeatGrid.updated > 10u * kSampleRate) return 0.0;
+    const double step = 60.0 * kSampleRate / (gBeatGrid.bpm * steps);
+    // Release notes early enough to be heard, not just processed, on the line.
+    const double outputDelay = AudioEngine::kOutputBridgePrimeFrames +
+        gAudioOutputLatencyMs.load(std::memory_order_relaxed) * 0.001 * kSampleRate;
+    const double beat = gBeatGrid.beatMs * 0.001 * kSampleRate + gNoteClock.offset - outputDelay;
+    const double position = (sample - beat) / step;
+    const double fraction = position - std::floor(position);
+    return fraction > 0.5 ? (1.0 - fraction) * step : 0.0;
+}
+
+static bool usesMidiPitch(AudioEngine* eng) {
+    return eng->display.pitchSource.load(std::memory_order_relaxed) !=
+           static_cast<int>(PitchSource::Audio);
+}
+
+static void queueMidiVoiceEvent(int note, bool on, bool playsInput, bool gatesVoice,
+                                double sample, double delay) {
+    harmonizer::MidiNoteEvent event;
+    event.due = static_cast<uint64_t>(std::max(0.0, sample));
+    event.soundsAt = event.due + static_cast<uint64_t>(delay);
+    event.note = static_cast<uint8_t>(note);
+    event.on = on;
+    event.playsInput = playsInput;
+    event.gatesVoice = gatesVoice;
+    gMidiVoices.push(event);
+}
+
+static void deferNote(double sample, int note, bool on) {
+    gDeferredNotes.push_back({sample, note, on});
+    gDeferredCount.store(static_cast<int>(gDeferredNotes.size()), std::memory_order_release);
+}
+
+static void applyNoteOn(AudioEngine* eng, int note) {
     uint64_t stamp = ++eng->noteCounter;
     eng->display.beginGlide(note, eng->sampleClock.load(std::memory_order_relaxed));
 
@@ -1931,9 +2161,7 @@ static void handleNoteOn(AudioEngine* eng, int note) {
         eng->capture.appendMidi(eng->sampleClock.load(std::memory_order_relaxed), true, note);
 }
 
-static void handleNoteOff(AudioEngine* eng, int note) {
-    if (note < 0 || note > 127) return;
-    std::lock_guard<std::mutex> lock(eng->midiMutex);
+static void applyNoteOff(AudioEngine* eng, int note) {
     if (eng->capture.active.load(std::memory_order_acquire))
         eng->capture.appendMidi(eng->sampleClock.load(std::memory_order_relaxed), false, note);
     for (int v = 0; v < kMaxVoices; v++) {
@@ -1949,13 +2177,85 @@ static void handleNoteOff(AudioEngine* eng, int note) {
     }
 }
 
+static void handleNoteOn(AudioEngine* eng, int note, const NoteOrigin& origin = {}) {
+    if (note < 0 || note > 127) return;
+    std::lock_guard<std::mutex> lock(eng->midiMutex);
+    double sample = noteSample(eng, origin);
+    if (usesMidiPitch(eng)) {
+        sample += eng->display.midiTimingMs.load(std::memory_order_relaxed) * 0.001 * kSampleRate;
+        gNoteDelay[note] = quantizeDelay(eng, sample, origin);
+        queueMidiVoiceEvent(note, true, origin.playsInput, true, sample, gNoteDelay[note]);
+        applyNoteOn(eng, note);
+        return;
+    }
+    gNoteDelay[note] = quantizeDelay(eng, sample, origin);
+    if (gNoteDelay[note] > 0.0) deferNote(sample + gNoteDelay[note], note, true);
+    else applyNoteOn(eng, note);
+}
+
+// A note that was put back also ends later, so it keeps its length.
+static void handleNoteOff(AudioEngine* eng, int note, const NoteOrigin& origin = {}) {
+    if (note < 0 || note > 127) return;
+    std::lock_guard<std::mutex> lock(eng->midiMutex);
+    double sample = noteSample(eng, origin);
+    if (usesMidiPitch(eng)) {
+        sample += eng->display.midiTimingMs.load(std::memory_order_relaxed) * 0.001 * kSampleRate;
+        queueMidiVoiceEvent(note, false, origin.playsInput, !eng->sustainOn, sample,
+                            gNoteDelay[note]);
+        applyNoteOff(eng, note);
+    } else if (gNoteDelay[note] > 0.0) {
+        deferNote(sample + gNoteDelay[note], note, false);
+    } else {
+        applyNoteOff(eng, note);
+    }
+}
+
+// Audio worker. If a request holds the lock, the next call picks it up.
+static void applyDeferredNotes(AudioEngine* eng) {
+    if (gDeferredCount.load(std::memory_order_acquire) == 0) return;
+    std::unique_lock<std::mutex> lock(eng->midiMutex, std::try_to_lock);
+    if (!lock.owns_lock()) return;
+    const double clock = static_cast<double>(eng->sampleClock.load(std::memory_order_relaxed));
+    for (;;) {
+        size_t next = gDeferredNotes.size();
+        for (size_t i = 0; i < gDeferredNotes.size(); ++i)
+            if (gDeferredNotes[i].sample <= clock &&
+                (next == gDeferredNotes.size() ||
+                 gDeferredNotes[i].sample < gDeferredNotes[next].sample)) next = i;
+        if (next == gDeferredNotes.size()) break;
+        const DeferredNote note = gDeferredNotes[next];
+        gDeferredNotes.erase(gDeferredNotes.begin() + static_cast<std::ptrdiff_t>(next));
+        if (note.on) applyNoteOn(eng, note.note);
+        else applyNoteOff(eng, note.note);
+    }
+    gDeferredCount.store(static_cast<int>(gDeferredNotes.size()), std::memory_order_release);
+}
+
+// Pages in different browsers each run a clock. Follow one of them: the page
+// that clocks the most devices, for as long as it keeps sending.
+static void setBeatGrid(AudioEngine* eng, double clientMs, double beatMs, double bpm,
+                        const std::string& source, int devices) {
+    std::lock_guard<std::mutex> lock(eng->midiMutex);
+    const uint64_t clock = eng->sampleClock.load(std::memory_order_relaxed);
+    if (clientMs > 0.0) gNoteClock.sampleAt(clientMs, clock);
+    const bool followed = gBeatGrid.bpm > 0.0 && source != gBeatGrid.source &&
+        clock - gBeatGrid.updated < 4u * kSampleRate;
+    if (followed && (bpm <= 0.0 || devices <= gBeatGrid.devices)) return;
+    gBeatGrid = {beatMs, bpm, clock, source, devices};
+}
+
 static void handleSustainOff(AudioEngine* eng) {
     for (int v = 0; v < kMaxVoices; v++) {
         if (eng->voices[v].sustained) {
             eng->voices[v].gateOn.store(false, std::memory_order_relaxed);
             eng->voices[v].sustained = false;
             int n = eng->voices[v].midiNote.load(std::memory_order_relaxed);
-            if (n >= 0) eng->display.noteOff(n);
+            if (n >= 0) {
+                eng->display.noteOff(n);
+                if (usesMidiPitch(eng))
+                    queueMidiVoiceEvent(n, false, false, true, static_cast<double>(
+                        eng->sampleClock.load(std::memory_order_relaxed)), gNoteDelay[n]);
+            }
         }
     }
 }
@@ -2062,6 +2362,10 @@ static std::string controlsJson(AudioEngine* eng) {
         << ",\"chorusMix\":" << eng->display.chorusMix.load(std::memory_order_relaxed)
         << ",\"reverbMix\":" << eng->display.reverbMix.load(std::memory_order_relaxed)
         << ",\"freezeTone\":" << eng->display.freezeTone.load(std::memory_order_relaxed)
+        << ",\"pitchSource\":\""
+        << kPitchSourceKeys[eng->display.pitchSource.load(std::memory_order_relaxed)]
+        << "\",\"midiTimingMs\":" << eng->display.midiTimingMs.load(std::memory_order_relaxed)
+        << ",\"quantizeSteps\":" << eng->display.quantizeSteps.load(std::memory_order_relaxed)
         << ",\"unvoicedMode\":\""
         << unvoicedModeKey(eng->display.unvoicedMode.load(std::memory_order_relaxed))
         << "\"";
@@ -2422,7 +2726,13 @@ static std::string stateJson(AudioEngine* eng) {
             eng->testToneEndClock.load(std::memory_order_relaxed) ? "true" : "false")
         << ",\"backendKey\":\"" HARMONIZER_BACKEND_KEY "\""
         << ",\"dspBackend\":\"" HARMONIZER_DSP_BACKEND "\""
-        << ",\"dspLatencyMs\":" << eng->dspLatencyMs()
+        << ",\"dspLatencyMs\":" << (
+            eng->display.pitchSource.load(std::memory_order_relaxed) ==
+                    static_cast<int>(PitchSource::Audio)
+                ? eng->dspLatencyMs()
+                : 1000.0 * (harmonizer::MidiVoiceEngine::fixedDelaySamples() +
+                            AudioEngine::kOutputBridgePrimeFrames) / kSampleRate)
+        << ",\"midiSoundLagMs\":" << eng->display.midiSoundLagMs.load(std::memory_order_relaxed)
         << ",\"earlyPathLatencyMs\":" << eng->display.earlyPathLatencyMs.load(std::memory_order_relaxed)
         << ",\"qualityPathLatencyMs\":" << eng->display.qualityPathLatencyMs.load(std::memory_order_relaxed)
         << ",\"midiReady\":" << (gMidiReady.load(std::memory_order_relaxed) ? "true" : "false")
@@ -2498,6 +2808,16 @@ static void applyControls(AudioEngine* eng, const std::string& query) {
                 clampf(v, -24.0f, 24.0f), std::memory_order_relaxed);
         }
     }
+    if (queryFloat(query, "midiTiming", v))
+        eng->display.midiTimingMs.store(clampf(v, 0.0f, kMaxMidiTimingMs),
+                                        std::memory_order_relaxed);
+    if (queryFloat(query, "quantize", v))
+        eng->display.quantizeSteps.store(std::clamp(static_cast<int>(v), 0, 16),
+                                         std::memory_order_relaxed);
+    const std::string pitchSource = queryString(query, "pitchSource");
+    if (!pitchSource.empty())
+        eng->display.pitchSource.store(pitchSourceFromKey(pitchSource),
+                                       std::memory_order_relaxed);
     std::string unvoicedMode = queryString(query, "unvoiced");
     if (!unvoicedMode.empty()) {
         eng->display.unvoicedMode.store(unvoicedModeFromKey(unvoicedMode),
@@ -2547,11 +2867,14 @@ static void startTestTone(AudioEngine* eng) {
 static void applyBrowserMidi(AudioEngine* eng, const std::string& query) {
     std::string event = queryString(query, "event");
     float value = 0.0f;
+    NoteOrigin origin;
+    origin.playsInput = queryString(query, "source") != "keyboard";
+    origin.clientMs = std::strtod(queryString(query, "t").c_str(), nullptr);
 
     if (event == "on" && queryFloat(query, "note", value)) {
-        handleNoteOn(eng, (int)value);
+        handleNoteOn(eng, (int)value, origin);
     } else if (event == "off" && queryFloat(query, "note", value)) {
-        handleNoteOff(eng, (int)value);
+        handleNoteOff(eng, (int)value, origin);
     } else if (event == "cc") {
         float cc = 0.0f;
         if (queryFloat(query, "cc", cc) && queryFloat(query, "value", value)) {
@@ -2563,6 +2886,11 @@ static void applyBrowserMidi(AudioEngine* eng, const std::string& query) {
                 setFreezeHeld(eng, controller - 66, value >= 64.0f, false);
             }
         }
+    } else if (event == "beat" && queryFloat(query, "bpm", value)) {
+        setBeatGrid(eng, origin.clientMs,
+                    std::strtod(queryString(query, "beat").c_str(), nullptr),
+                    clampf(value, 0.0f, 400.0f), queryString(query, "source"),
+                    std::atoi(queryString(query, "devices").c_str()));
     } else if (event == "bend" && queryFloat(query, "semitones", value)) {
         eng->pitchBend.store(clampf(value, -kBendRange, kBendRange), std::memory_order_relaxed);
     }
@@ -3073,6 +3401,8 @@ static int runRender(const std::string& capDir) {
             eng->display.freezeTranspose[layer].store(
                 metaFloat((prefix + "Transpose").c_str(), kDefaultFreezeTranspose));
         }
+        eng->display.pitchSource.store(pitchSourceFromKey(metaString("pitchSource", "audio")));
+        eng->display.midiTimingMs.store(metaFloat("midiTimingMs", kDefaultMidiTimingMs));
         eng->display.unvoicedMode.store(unvoicedModeFromKey(
             metaString("unvoicedMode", unvoicedModeKey(static_cast<int>(kDefaultUnvoicedMode)))));
 #ifdef HARMONIZER_CUSTOM_PITCH_CONTROL

@@ -13,6 +13,7 @@ sources=(
   audio_stream_stop.hpp
   collier_effects.hpp
   input_channel_mix.hpp
+  midi_voice_engine.hpp
   CMakeLists.txt
   scripts/build_backend_lab.sh
   backends/*.cpp

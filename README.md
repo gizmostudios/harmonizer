@@ -182,6 +182,23 @@ new value. Drag or use the arrow keys to reach 100% or more.
 single input, or a pair such as **Input 1+2** to mix both at full level. The
 choice is remembered for each device.
 
+**Pitch from** sets where the input's pitch comes from. *Listening* detects it,
+for voices. The *MIDI* choices are for a monophonic synth, such as a MicroBrute,
+that is both the audio input and the MIDI input: its notes give the exact pitch,
+so nothing is detected. The note the synth plays passes straight through and the
+other held keys are shifted from it, which makes the synth polyphonic with one
+shared filter and envelope. Pick the choice that matches the synth's note
+priority, and select the synth under **MIDI input** so that other devices do not
+count as notes it plays. The pitch shifter, Stability and Unvoiced settings are
+not used in this mode. If held notes click when you press another key, adjust
+**MIDI timing**; hover over it to see the last measured delay.
+
+**Quantize** lines played notes up with the clock. A note played just before a
+grid line waits for it; one that is late plays right away, because live sound
+cannot be moved back in time. With a MIDI pitch source the synth's sound waits
+together with its note, so a chord whose keys land a little apart starts as one.
+Quantize needs the clock to be on.
+
 The **Clock** control sends MIDI clock (24 ticks per beat) to connected MIDI
 outputs while the page is open. It defaults to 120 BPM; type a tempo, or drag
 below 20 to turn it off. Click its chevron to choose which devices receive it:

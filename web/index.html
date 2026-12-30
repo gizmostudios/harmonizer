@@ -368,6 +368,7 @@
     }
     .chevron[aria-expanded="true"]::before { transform: translateY(-2px) rotate(45deg); }
     .control > [hidden],
+    .control.drag-number-control[hidden],
     .clock-outputs[hidden] { display: none; }
     .clock-outputs label, .compact .clock-outputs label {
       display: grid;
@@ -533,6 +534,19 @@
         </div>
         <button id="testToneBtn" type="button">test output</button>
       </div>
+      <div class="control">
+        <label for="pitchSource">Pitch from</label>
+        <select id="pitchSource" aria-label="Where the input pitch comes from">
+          <option value="audio">Listening (voice)</option>
+          <option value="midi">MIDI, last note</option>
+          <option value="midi-low">MIDI, lowest note</option>
+          <option value="midi-high">MIDI, highest note</option>
+        </select>
+      </div>
+      <label id="midiTimingControl" class="control drag-number-control" hidden>
+        <span>MIDI timing</span>
+        <button id="midiTiming" class="drag-number-value" type="button" role="spinbutton" aria-label="Time between a MIDI note and its sound"></button>
+      </label>
       <label class="control drag-number-control">
         <span>Blend</span>
         <button id="mix" class="drag-number-value" type="button" role="spinbutton" aria-label="Wet dry blend"></button>
@@ -549,7 +563,7 @@
         <span>Gate</span>
         <button id="gate" class="drag-number-value" type="button" role="spinbutton" aria-label="Pitch gate"></button>
       </label>
-      <label class="control drag-number-control">
+      <label id="stableControl" class="control drag-number-control">
         <span>Stability</span>
         <button id="stable" class="drag-number-value" type="button" role="spinbutton" aria-label="Pitch stability window"></button>
       </label>
@@ -622,6 +636,18 @@
         <button id="clockBpm" class="drag-number-value" type="button" role="spinbutton" aria-label="MIDI clock tempo"></button>
       </div>
       <div id="clockOutputs" class="control clock-outputs" role="group" aria-label="Devices that receive the clock" hidden></div>
+      <div id="quantizeControl" class="control">
+        <label for="quantize">Quantize</label>
+        <select id="quantize" aria-label="Quantize played notes to the clock">
+          <option value="0">Off</option>
+          <option value="1">1/4</option>
+          <option value="2">1/8</option>
+          <option value="3">1/8 triplet</option>
+          <option value="4">1/16</option>
+          <option value="6">1/16 triplet</option>
+          <option value="8">1/32</option>
+        </select>
+      </div>
       <label class="control drag-number-control">
         <span>Keyboard octave</span>
         <button id="keyboardOctave" class="drag-number-value" type="button" role="spinbutton" aria-label="Computer keyboard start octave"></button>
@@ -695,6 +721,11 @@
     const freezeTriggers = [1, 2, 3].map((layer) =>
       document.getElementById(`freeze${layer}Trigger`));
     const clearFreezes = document.getElementById('clearFreezes');
+    const pitchSource = document.getElementById('pitchSource');
+    const quantize = document.getElementById('quantize');
+    const quantizeControl = document.getElementById('quantizeControl');
+    const midiTimingControl = document.getElementById('midiTimingControl');
+    const stableControl = document.getElementById('stableControl');
     const immediacyControl = document.getElementById('immediacyControl');
     let lastCaptureDir = '';
     const controls = {
@@ -714,6 +745,7 @@
       freeze3Level: document.getElementById('freeze3Level'),
       freeze3Transpose: document.getElementById('freeze3Transpose'),
       freezeTone: document.getElementById('freezeTone'),
+      midiTiming: document.getElementById('midiTiming'),
       clockBpm: document.getElementById('clockBpm'),
       keyboardOctave: document.getElementById('keyboardOctave'),
     };
@@ -740,6 +772,7 @@
       freeze3Transpose: { min: -24, max: 24, step: 0.01, start: 0, pixelsPerStep: 0.25, format: formatTranspose },
       freezeTone: { min: 0, max: 1, step: 0.01, start: 1, typedScale: 100, typedDigits: 2, format: (value) => `${Math.round(value * 100)}% open` },
       // One step below the slowest tempo turns the clock off.
+      midiTiming: { min: 0, max: 40, step: 0.5, start: 5, format: (value) => `${value.toFixed(1)} ms` },
       clockBpm: { min: MIN_CLOCK_BPM - 1, max: 300, step: 1, start: 120, server: false, format: (value) => value < MIN_CLOCK_BPM ? 'off' : `${Math.round(value)} BPM` },
       keyboardOctave: { min: 0, max: 5, step: 1, start: 3, server: false, format: (value) => String(Math.round(value)) },
     };
@@ -760,6 +793,8 @@
     let state = null;
     let applyingRemote = false;
     let controlsInitialized = false;
+    let pitchSourcePending = false;
+    let quantizePending = false;
     let pendingBackend = '';
     let backendSwitchTimer = 0;
     let browserMidiStatus = 'keys ready';
@@ -1650,6 +1685,10 @@
         if (value != null) setControl(id, value, false);
       }
       if (savedUnvoicedMode) setUnvoicedMode(savedUnvoicedMode, false, false);
+      const savedPitchSource = storedSetting('pitchSource', '');
+      if (savedPitchSource) pitchSource.value = savedPitchSource;
+      const savedQuantize = storedSetting('quantize', '');
+      if (savedQuantize) quantize.value = savedQuantize;
     }
 
     function setAudioLevel(fill, label, linear) {
@@ -1715,7 +1754,29 @@
       if (next.backendKey && backend.querySelector(`option[value="${next.backendKey}"]`)) {
         backend.value = next.backendKey;
       }
-      const supportsUnvoicedModes = next.backendKey === 'live512' || next.backendKey === 'parallel';
+      const midiPitch = (next.pitchSource || 'audio') !== 'audio';
+      // Another page can change this, so always show what the engine uses.
+      if (!pitchSourcePending && next.pitchSource && pitchSource.value !== next.pitchSource) {
+        pitchSource.value = next.pitchSource;
+      }
+      if (!quantizePending && next.quantizeSteps != null &&
+          quantize.value !== String(next.quantizeSteps)) {
+        quantize.value = String(next.quantizeSteps);
+      }
+      const clockRunning = controlValue('clockBpm') >= MIN_CLOCK_BPM;
+      quantizeControl.classList.toggle('is-disabled', !clockRunning);
+      quantize.disabled = !clockRunning;
+      quantizeControl.title = clockRunning
+        ? 'Notes played just before a grid line wait for it. Late notes play right away.'
+        : 'Turn the clock on to quantize to it.';
+      midiTimingControl.hidden = !midiPitch;
+      const soundLag = Number(next.midiSoundLagMs ?? -1);
+      midiTimingControl.title = soundLag >= 0
+        ? `The last note after a silence sounded ${soundLag.toFixed(1)} ms after its MIDI message. About 3 ms less than that works best.`
+        : 'Raise or lower this if held notes click when you press another key.';
+      stableControl.classList.toggle('is-disabled', midiPitch);
+      controls.stable.disabled = midiPitch;
+      const supportsUnvoicedModes = !midiPitch && (next.backendKey === 'live512' || next.backendKey === 'parallel');
       unvoicedGroup.classList.toggle('is-disabled', !supportsUnvoicedModes);
       unvoicedGroup.setAttribute('aria-disabled', String(!supportsUnvoicedModes));
       unvoicedGroup.title = supportsUnvoicedModes
@@ -1723,7 +1784,7 @@
         : 'Unvoiced comparison modes are implemented in Rubber Band Live 512.';
       tcBypassMode.disabled = !supportsUnvoicedModes;
       holdRatioMode.disabled = !supportsUnvoicedModes;
-      const supportsParallelBlend = next.backendKey === 'parallel';
+      const supportsParallelBlend = !midiPitch && next.backendKey === 'parallel';
       immediacyControl.classList.toggle('is-disabled', !supportsParallelBlend);
       immediacyControl.title = supportsParallelBlend
         ? 'Sets the R2 onset contribution; it yields to Live512 after the quality path arrives.'
@@ -1780,7 +1841,7 @@
         `device reported in ${Number(next.audioInputLatencyMs || 0).toFixed(1)} ms ` +
           `out ${Number(next.audioOutputLatencyMs || 0).toFixed(1)} ms`,
         next.dspBackend
-          ? `engine ${next.dspBackend} DSP path ${Number(next.dspLatencyMs || 0).toFixed(1)} ms`
+          ? `engine ${midiPitch ? 'MIDI voices' : next.dspBackend} DSP path ${Number(next.dspLatencyMs || 0).toFixed(1)} ms`
           : 'engine unknown',
         Number(next.earlyPathLatencyMs) > 0 && Number(next.qualityPathLatencyMs) > 0
           ? `DSP paths early ${Number(next.earlyPathLatencyMs).toFixed(1)} ms / quality ${Number(next.qualityPathLatencyMs).toFixed(1)} ms`
@@ -1831,6 +1892,8 @@
             next[`freeze${layer}Transpose`] ?? (next.freezeTranspose || [])[layer - 1], false);
         }
         setUnvoicedMode(next.unvoicedMode, false, false);
+        pitchSource.value = next.pitchSource || 'audio';
+        setControl('midiTiming', next.midiTimingMs, false);
         applyingRemote = false;
       }
 
@@ -1883,6 +1946,9 @@
         freeze3Transpose: String(controlValue('freeze3Transpose')),
         freezeTone: String(controlValue('freezeTone')),
         unvoiced: unvoicedMode,
+        pitchSource: pitchSource.value || 'audio',
+        midiTiming: String(controlValue('midiTiming')),
+        quantize: quantize.value || '0',
       });
       const response = await fetch(`/api/control?${params.toString()}`);
       applyState(await response.json());
@@ -2114,6 +2180,8 @@
       const params = new URLSearchParams({
         event: eventName,
         note: String(note),
+        source: 'keyboard',
+        t: String(performance.timeOrigin + performance.now()),
       });
       sendMidi(params);
     }
@@ -2190,6 +2258,7 @@
       const [status, data1, data2] = event.data;
       const command = status & 0xf0;
       const params = new URLSearchParams();
+      params.set('t', String(performance.timeOrigin + event.timeStamp));
 
       if (command === 0x90 && data2 > 0) {
         params.set('event', 'on');
@@ -2405,13 +2474,29 @@
 
     // Ticks are queued slightly ahead with exact timestamps, so page timers and
     // drawing do not affect the tempo.
+    // The engine quantizes notes to the same beat the devices get.
+    let beatShared = false;
+    const beatSource = Math.random().toString(36).slice(2);
+    function shareBeat(bpm, at) {
+      beatShared = bpm > 0;
+      sendMidi(new URLSearchParams({
+        event: 'beat',
+        source: beatSource,
+        devices: String(midiClockOutputs().length),
+        bpm: String(bpm),
+        beat: String(performance.timeOrigin + at),
+        t: String(performance.timeOrigin + performance.now()),
+      }));
+    }
+
     function scheduleMidiClock() {
       const bpm = controlValue('clockBpm');
       const outputs = midiClockOutputs();
-      if (bpm < MIN_CLOCK_BPM || outputs.length === 0) {
+      if (bpm < MIN_CLOCK_BPM) {
         nextClockTickAt = 0;
         clockTickIndex = 0;
         flushQueuedChanges();
+        if (beatShared) shareBeat(0, 0);
         return;
       }
       const now = performance.now();
@@ -2434,6 +2519,7 @@
         }
         if (clockTickIndex % CLOCK_TICKS_PER_BEAT === 0) {
           setTimeout(flushQueuedChanges, nextClockTickAt - now);
+          if (quantize.value !== '0') shareBeat(bpm, nextClockTickAt);
         }
         clockTickIndex += 1;
         nextClockTickAt += interval;
@@ -2460,6 +2546,7 @@
     }
 
     async function initBrowserMidi() {
+      startMidiClock();
       if (!navigator.requestMIDIAccess) {
         updateMidiStatus(false, 'web-midi-unavailable');
         return;
@@ -2468,7 +2555,6 @@
         midiAccess = await navigator.requestMIDIAccess({ sysex: false });
         attachMidiInputs(midiAccess);
         midiAccess.onstatechange = () => attachMidiInputs(midiAccess);
-        startMidiClock();
       } catch (error) {
         midiInputValue.textContent = 'denied';
         renderClockOutputs();
@@ -2669,6 +2755,16 @@
     });
     horizontalFlow.addEventListener('click', () => setOrientation('horizontal'));
     verticalFlow.addEventListener('click', () => setOrientation('vertical'));
+    pitchSource.addEventListener('change', () => {
+      storeSetting('pitchSource', pitchSource.value);
+      pitchSourcePending = true;
+      pushControls().catch(() => {}).finally(() => { pitchSourcePending = false; });
+    });
+    quantize.addEventListener('change', () => {
+      storeSetting('quantize', quantize.value);
+      quantizePending = true;
+      pushControls().catch(() => {}).finally(() => { quantizePending = false; });
+    });
     tcBypassMode.addEventListener('click', () => {
       setUnvoicedMode('tc-bypass');
       pushControls().catch(() => {});
